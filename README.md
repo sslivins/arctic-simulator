@@ -201,4 +201,4 @@ arctic-simulator/
 
 ## License
 
-Private — same terms as arctic-controller.
+[MIT](LICENSE) © 2026 Stefan Slivinski
