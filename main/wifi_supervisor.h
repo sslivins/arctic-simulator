@@ -11,11 +11,15 @@
  *
  * Invariants:
  *   - at most one esp_wifi_connect() in flight: a connect is "in flight"
- *     from the moment it is issued until DISCONNECTED, GOT_IP or a
- *     synchronous connect error ends it; nothing starts another meanwhile;
+ *     from the moment it is issued until DISCONNECTED, GOT_IP, a
+ *     synchronous connect error or kConnectTimeoutUs (Runtime: associated
+ *     but no DHCP answer, say) ends it; nothing starts another meanwhile;
  *   - at most one reconnect timer armed, and only while no connect is in
  *     flight; its expiry counts only if it carries the current generation
- *     and its due time has passed.
+ *     and its due time has passed. If the expiry never arrives (the timer
+ *     failed to arm, or the event was dropped), the watchdog tick starts
+ *     the retry once it is kRetryOverdueUs late — so Runtime never stalls
+ *     with nothing in flight and nothing pending.
  */
 #pragma once
 
@@ -41,6 +45,15 @@ constexpr uint32_t kBootRetries = 5;
 /// Consecutive no-IP watchdog restarts (no IP in between) before the
 /// watchdog stops restarting; STA retries then carry on in-process forever.
 constexpr uint32_t kMaxNoIpRestarts = 6;
+
+/// Runtime: a connect with neither GOT_IP nor DISCONNECTED after this long
+/// (associated but DHCP never answered, say) is ended with a disconnect,
+/// and the backoff carries on.
+constexpr int64_t kConnectTimeoutUs = 40LL * 1000 * 1000;
+
+/// Runtime: a reconnect whose timer expiry hasn't arrived this long after
+/// it was due is started by the watchdog tick instead.
+constexpr int64_t kRetryOverdueUs = 5LL * 1000 * 1000;
 
 /// Phase to start in.
 ///   have_creds: an SSID is configured (NVS or Kconfig).
@@ -101,6 +114,8 @@ struct Actions {
     bool     restart       = false;  // no IP for kNoIpRestartUs
     bool     restart_capped = false; // ...but kMaxNoIpRestarts already used
                                      //   (set once; keep retrying instead)
+    bool     stalled       = false;  // WatchdogTick ended a stalled connect
+    bool     overdue       = false;  // WatchdogTick started an overdue retry
     bool     portal        = false;  // BootGiveUp: entered the portal
     bool     ignored       = false;  // stale or out-of-phase event
 };
@@ -196,6 +211,27 @@ public:
             break;
 
         case Ev::WatchdogTick: {
+            if (phase_ == Phase::Runtime && connecting_ &&
+                e.now_us - connect_started_us_ >= kConnectTimeoutUs) {
+                // Neither GOT_IP nor DISCONNECTED: end this attempt here.
+                // The DISCONNECTED the disconnect may produce finds the
+                // retry already pending and adds nothing.
+                connecting_ = false;
+                markOffline(e.now_us);
+                a.stalled = true;
+                a.disconnect = true;
+                retryOrFail(a);
+            } else if (phase_ == Phase::Runtime && timer_pending_ &&
+                       !connecting_ && !connected_ &&
+                       e.now_us - due_us_ >= kRetryOverdueUs) {
+                // The expiry never came (arming failed, event dropped).
+                ++gen_;              // a late expiry is now stale
+                timer_pending_ = false;
+                a.cancel_timer = true;
+                a.overdue = true;
+                ++reconnect_attempts_;
+                startConnect(a);
+            }
             const bool due = phase_ == Phase::Runtime && !connected_ &&
                 backoff::shouldRestart(true, offline_since_us_, e.now_us);
             if (!due) break;
@@ -241,6 +277,7 @@ private:
 
     void startConnect(Actions& a) {
         connecting_ = true;
+        connect_started_us_ = last_now_us_;
         a.connect = true;
     }
 
@@ -272,6 +309,7 @@ private:
     bool     timer_pending_      = false;
     uint32_t gen_                = 0;
     int64_t  due_us_             = 0;      // pending timer's due time
+    int64_t  connect_started_us_ = 0;      // in-flight connect's start
     int64_t  last_now_us_        = 0;
     int64_t  offline_since_us_   = 0;
     uint32_t backoff_attempt_    = 0;

@@ -97,7 +97,6 @@ static sup::Supervisor*   s_sup   = nullptr;   // supervisor task only
 // also checks the due time, so that expiry is ignored and the real one
 // (still armed) counts.
 static esp_timer_handle_t s_reconnect_timer = nullptr;
-static esp_timer_handle_t s_watchdog_timer  = nullptr;
 static std::atomic<uint32_t> s_timer_gen{0};
 static uint32_t           s_cred_hash = 0;      // credHash of the creds in use
 static bool               s_verified = false;  // ...which have produced an IP
@@ -249,14 +248,12 @@ static void armReconnect(uint32_t gen, uint32_t delay_ms) {
         esp_timer_start_once(s_reconnect_timer, (uint64_t)delay_ms * 1000);
     if (err != ESP_OK) {
         // Not expected for a stopped, valid timer. Don't spin on it: the
-        // supervisor keeps waiting for this expiry, and the no-IP watchdog
-        // restarts the chip within 5 min.
-        ESP_LOGE(TAG, "Reconnect timer failed (%s); the no-IP watchdog will "
-                      "restart the chip", esp_err_to_name(err));
+        // supervisor task's watchdog tick starts the retry once it is
+        // overdue (sup::kRetryOverdueUs).
+        ESP_LOGE(TAG, "Reconnect timer failed (%s); the watchdog tick will "
+                      "retry", esp_err_to_name(err));
     }
 }
-
-static void watchdogTimerCb(void*) { post(sup::Ev::WatchdogTick, 0); }
 
 static void publish() {
     const sup::Supervisor& s = *s_sup;
@@ -299,6 +296,11 @@ static bool process(Msg& m) {
     } else if (m.ev.type == sup::Ev::LostIp) {
         ESP_LOGW(TAG, "Lost IP address%s", a.disconnect
                  ? " while associated — reassociating" : "");
+    } else if (a.stalled) {
+        ESP_LOGW(TAG, "Connect attempt got no IP in %ld s — ending it",
+                 (long)(sup::kConnectTimeoutUs / 1000000));
+    } else if (a.overdue) {
+        ESP_LOGW(TAG, "Reconnect timer expiry missing — retrying now");
     }
     if (a.cancel_timer) disarmReconnect();
 
@@ -325,7 +327,7 @@ static bool process(Msg& m) {
 
     bool follow_up = false;
     if (a.connect) {
-        if (m.ev.type == sup::Ev::ReconnectDue) {
+        if (m.ev.type == sup::Ev::ReconnectDue || a.overdue) {
             ESP_LOGI(TAG, "Reconnecting (attempt %lu)",
                      (unsigned long)s_sup->reconnectAttempts());
         } else if (a.attempt) {
@@ -385,11 +387,25 @@ static bool process(Msg& m) {
     return follow_up;
 }
 
+// Events from the queue, plus a watchdog tick every WD_PERIOD_US generated
+// here (not by a timer, so it can't be dropped): it restarts after the no-IP
+// window, ends stalled connects and starts overdue retries.
 static void supervisorTask(void*) {
     Msg m;
+    int64_t next_tick = esp_timer_get_time() + (int64_t)WD_PERIOD_US;
     for (;;) {
-        if (xQueueReceive(s_queue, &m, portMAX_DELAY) != pdTRUE) continue;
-        while (process(m)) {}
+        const int64_t now = esp_timer_get_time();
+        const TickType_t wait = now >= next_tick ? 0
+            : pdMS_TO_TICKS((uint32_t)((next_tick - now) / 1000)) + 1;
+        if (xQueueReceive(s_queue, &m, wait) == pdTRUE) {
+            while (process(m)) {}
+        }
+        if (esp_timer_get_time() >= next_tick) {
+            next_tick = esp_timer_get_time() + (int64_t)WD_PERIOD_US;
+            Msg t = {};
+            t.ev.type = sup::Ev::WatchdogTick;
+            while (process(t)) {}
+        }
     }
 }
 
@@ -719,29 +735,22 @@ esp_err_t init() {
         ESP_LOGE(TAG, "Out of memory creating the Wi-Fi supervisor queue");
         return ESP_ERR_NO_MEM;
     }
-    const BaseType_t task_ok =
-        xTaskCreate(supervisorTask, "wifi_sup", 4096, nullptr, 5, nullptr);
-    if (task_ok != pdPASS) {
-        ESP_LOGE(TAG, "Out of memory creating the Wi-Fi supervisor task");
-        return ESP_ERR_NO_MEM;
-    }
     const esp_timer_create_args_t rc_args = {
         .callback = &reconnectTimerCb, .arg = nullptr,
         .dispatch_method = ESP_TIMER_TASK, .name = "wifi_reconnect",
         .skip_unhandled_events = true,
     };
-    const esp_timer_create_args_t wd_args = {
-        .callback = &watchdogTimerCb, .arg = nullptr,
-        .dispatch_method = ESP_TIMER_TASK, .name = "wifi_watchdog",
-        .skip_unhandled_events = true,
-    };
-    esp_err_t err = esp_timer_create(&rc_args, &s_reconnect_timer);
-    if (err == ESP_OK) err = esp_timer_create(&wd_args, &s_watchdog_timer);
-    if (err == ESP_OK) err = esp_timer_start_periodic(s_watchdog_timer, WD_PERIOD_US);
+    const esp_err_t err = esp_timer_create(&rc_args, &s_reconnect_timer);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Could not create the Wi-Fi timers: %s",
+        ESP_LOGE(TAG, "Could not create the Wi-Fi reconnect timer: %s",
                  esp_err_to_name(err));
         return err;
+    }
+    const BaseType_t task_ok =
+        xTaskCreate(supervisorTask, "wifi_sup", 4096, nullptr, 5, nullptr);
+    if (task_ok != pdPASS) {
+        ESP_LOGE(TAG, "Out of memory creating the Wi-Fi supervisor task");
+        return ESP_ERR_NO_MEM;
     }
 
     ESP_ERROR_CHECK(esp_netif_init());

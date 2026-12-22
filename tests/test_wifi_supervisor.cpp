@@ -338,6 +338,60 @@ void test_restart_below_cap() {
     CHECK(s.handle(ev(Ev::WatchdogTick, kNoIpRestartUs + 1)).restart);
 }
 
+void test_stalled_connect_at_cap_is_ended() {
+    // Capped boot; every connect associates but gets neither GOT_IP nor
+    // DISCONNECTED. Each one is ended at kConnectTimeoutUs and the backoff
+    // carries on; never a second connect while one is in flight.
+    Supervisor s(Phase::Runtime, 0, kMaxNoIpRestarts);
+    int64_t t = S;
+    Actions a = s.handle(ev(Ev::StaStart, t));
+    CHECK(a.connect);
+    for (int i = 0; i < 30; ++i) {
+        const int64_t started = t;
+        const Actions early =
+            s.handle(ev(Ev::WatchdogTick, started + kConnectTimeoutUs - 1));
+        CHECK(!early.connect && !early.disconnect && !early.restart);
+        CHECK(s.connecting());
+        t = started + kConnectTimeoutUs;
+        const Actions end = s.handle(ev(Ev::WatchdogTick, t));
+        CHECK(end.stalled && end.disconnect && end.schedule && !end.connect);
+        CHECK(!end.restart && !s.connecting() && s.timerPending());
+        // The DISCONNECTED the disconnect produces adds nothing.
+        const Actions late = s.handle(ev(Ev::Disconnected, t + 1, 8));
+        CHECK(!late.schedule && !late.connect);
+        t += (int64_t)end.delay_ms * 1000;
+        a = s.handle(ev(Ev::ReconnectDue, t, 0, end.gen));
+        CHECK(a.connect);
+    }
+    CHECK(s.phase() == Phase::Runtime);
+}
+
+void test_missed_expiry_at_cap_is_serviced() {
+    // Capped boot; the reconnect expiry never arrives (arming failed or the
+    // event was dropped). The watchdog tick starts the retry once overdue.
+    Supervisor s(Phase::Runtime, 0, kMaxNoIpRestarts);
+    CHECK(s.handle(ev(Ev::StaStart, S)).connect);
+    int64_t t = 2 * S;
+    Actions d = s.handle(ev(Ev::Disconnected, t, 201));
+    for (int i = 0; i < 30; ++i) {
+        CHECK(d.schedule);
+        const int64_t due = t + (int64_t)d.delay_ms * 1000;
+        CHECK(!s.handle(ev(Ev::WatchdogTick, due + kRetryOverdueUs - 1)).connect);
+        t = due + kRetryOverdueUs;
+        const Actions w = s.handle(ev(Ev::WatchdogTick, t));
+        CHECK(w.overdue && w.connect && w.cancel_timer && !w.restart);
+        CHECK(s.connecting() && !s.timerPending());
+        // The missing expiry turning up late is stale.
+        CHECK(s.handle(ev(Ev::ReconnectDue, t + 1, 0, d.gen)).ignored);
+        d = s.handle(ev(Ev::Disconnected, t + 2, 201));
+        t += 2;
+    }
+    // Stall and overdue handling are Runtime-only (Boot has its own wait).
+    Supervisor b(Phase::Boot, 0);
+    b.handle(ev(Ev::StaStart, 0));
+    CHECK(!b.handle(ev(Ev::WatchdogTick, kConnectTimeoutUs + S)).disconnect);
+}
+
 void test_reconnect_due_ignored_when_not_pending() {
     Supervisor s(Phase::Runtime, S);
     // No timer was ever armed for gen 0.
@@ -367,6 +421,8 @@ int main() {
     test_verified_watchdog_restarts_have_no_portal_cap();
     test_restart_cap_keeps_retrying_in_process();
     test_restart_below_cap();
+    test_stalled_connect_at_cap_is_ended();
+    test_missed_expiry_at_cap_is_serviced();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
