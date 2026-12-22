@@ -404,7 +404,7 @@ static void renderNormalUI() {
 
     // IP at bottom
     if (wifi::isConnected()) {
-        fbDrawStrCentered(LCD_H - 12, wifi::getIPAddress(),
+        fbDrawStrCentered(LCD_H - 12, wifi::getIPAddress().str,
                           COL_DARK_GRAY, COL_BLACK, 1);
     }
 }

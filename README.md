@@ -66,11 +66,22 @@ Returns simulator status, Modbus statistics, and playback state.
 
 ### Wi-Fi recovery
 
-If the first connection after boot fails, the simulator opens the captive
-portal (see below). Once it has had an IP, a drop is never final: it
-reconnects with exponential backoff (1, 2, 4, 8, 16, then every 30 s) and
-restarts itself after 5 minutes without an IP. After such a restart it keeps
-retrying the saved network instead of opening the portal.
+Once the simulator has had an IP, a drop is never final: it reconnects with
+exponential backoff (1, 2, 4, 8, 16, then every 30 s) and restarts itself after
+5 minutes without an IP.
+
+The first IP from a set of credentials marks them as working (NVS key `ok`,
+cleared whenever the portal saves new ones). At boot:
+
+- No credentials: captive portal (see below).
+- Credentials that have never worked: 5 quick tries, then the portal.
+- Credentials that have worked: keep retrying the network (also after a power
+  cycle), never the portal straight away. After 6 no-IP restarts in a row (~30 min) it
+  opens the portal for 10 minutes in case the AP's password changed, then
+  retries the network again.
+
+The decisions live in `main/wifi_supervisor.h` (tested natively) and run on a
+single task, so Wi-Fi events, the reconnect timer and the watchdog can't race.
 
 ### Semantic state (preferred)
 

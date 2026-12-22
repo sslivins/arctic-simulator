@@ -98,7 +98,7 @@ extern "C" void app_main(void) {
         // STA connected — start the main API server
         api::start();
         status_led::setGreen();
-        ESP_LOGI(TAG, "API available at http://%s/api/status", wifi::getIPAddress());
+        ESP_LOGI(TAG, "API available at http://%s/api/status", wifi::getIPAddress().str);
     } else if (err == ESP_ERR_NOT_FINISHED) {
         // Provisioning mode — captive portal is already running
         ESP_LOGI(TAG, "WiFi provisioning active — connect to '%s'", wifi::getAPName());
@@ -118,7 +118,7 @@ extern "C" void app_main(void) {
     if (wifi::getMode() == wifi::Mode::PROVISIONING) {
         ESP_LOGI(TAG, "  WiFi:   provisioning (AP: %s)", wifi::getAPName());
     } else {
-        ESP_LOGI(TAG, "  WiFi:   %s", wifi::isConnected() ? wifi::getIPAddress() : "disconnected");
+        ESP_LOGI(TAG, "  WiFi:   %s", wifi::isConnected() ? wifi::getIPAddress().str : "disconnected");
     }
     ESP_LOGI(TAG, "  API:    %s", api::isRunning() ? "running" : "stopped");
 }

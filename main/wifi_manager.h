@@ -43,8 +43,10 @@ Mode getMode();
 /// True when STA is connected and has an IP.
 bool isConnected();
 
-/// STA IP address as string ("0.0.0.0" when not connected).
-const char* getIPAddress();
+/// STA IP address ("0.0.0.0" when not connected), copied out so the
+/// caller never reads a buffer the Wi-Fi task is rewriting.
+struct IpAddress { char str[16]; };
+IpAddress getIPAddress();
 
 /// SoftAP SSID (only meaningful when provisioning).
 const char* getAPName();
