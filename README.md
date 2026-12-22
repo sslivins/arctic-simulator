@@ -60,6 +60,36 @@ GET /api/status
 
 Returns simulator status, Modbus statistics, and playback state.
 
+`wifi` reports link health: `connected`, `rssi` (dBm), `disconnects` and
+`reconnect_attempts` since boot, `last_disconnect_reason` (ESP-IDF
+`wifi_err_reason_t`, 0 = none) and `offline_s`.
+
+### Wi-Fi recovery
+
+Once the simulator has had an IP, a drop is never final: it reconnects with
+exponential backoff (1, 2, 4, 8, 16, then every 30 s) and restarts itself after
+5 minutes without an IP. After 6 such restarts in a row with no IP in between
+it stops restarting and just keeps retrying every 30 s. The count lives in RTC
+memory: a power cycle or USB reset starts it again, and any IP clears it.
+A connect attempt that gets neither an IP nor a disconnect within 40 s (joined,
+but no DHCP answer) is ended and the backoff carries on.
+
+The first IP from a set of credentials marks them as working: NVS key `okh`
+holds a hash of the SSID and password that got it, so credentials changed
+from the portal or built in through Kconfig count as unproven until they
+connect. At boot:
+
+- No credentials: captive portal (see below).
+- Credentials that have never worked: 5 quick tries, then the portal.
+- Credentials that have worked: retry the network forever (also after a power
+  cycle or a no-IP restart); never the portal. If the AP's password really
+  changed, erase the simulator's NVS over USB (`idf.py erase-flash` or
+  `esptool.py erase_region 0x9000 0x6000`) and reflash, which brings the
+  portal back.
+
+The decisions live in `main/wifi_supervisor.h` (tested natively) and run on a
+single task, so Wi-Fi events, the reconnect timer and the watchdog can't race.
+
 ### Semantic state (preferred)
 
 Every field, flag, enum and fault is named by the **arctic-macon** library
