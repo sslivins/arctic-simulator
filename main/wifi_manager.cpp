@@ -13,9 +13,9 @@
  * Once STA has had an IP, a drop is never final: reconnect with
  * exponential backoff from an esp_timer, and restart the chip if there has
  * been no IP for 5 minutes. Credentials that have produced an IP are marked
- * verified in NVS; a boot with verified credentials keeps retrying STA
- * (no portal) until 6 no-IP restarts in a row, then offers the portal for
- * 10 minutes before trying STA again. The decisions live in
+ * verified in NVS (with a hash of the SSID + password, so changed
+ * credentials are not); a boot with verified credentials retries STA
+ * forever and never opens the portal. The decisions live in
  * wifi_supervisor.h and run on one task (see "STA supervisor task").
  */
 #include "wifi_manager.h"
@@ -25,7 +25,6 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
-#include "esp_attr.h"
 #include "esp_netif.h"
 #include "esp_mac.h"
 #include "mdns.h"
@@ -38,6 +37,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include <atomic>
 #include <string.h>
 #include <stdio.h>
 
@@ -53,7 +53,8 @@ static const char* TAG = "wifi";
 static const char* NVS_NAMESPACE = "wifi_creds";
 static const char* NVS_KEY_SSID  = "ssid";
 static const char* NVS_KEY_PASS  = "pass";
-static const char* NVS_KEY_OK    = "ok";  // these creds have produced an IP
+static const char* NVS_KEY_OK    = "okh";  // credHash of creds that produced an IP
+static const char* NVS_KEY_OK_V1 = "ok";   // older unbound flag; erased
 
 // ── Embedded captive-portal page ───────────────────────────────────────
 extern const uint8_t portal_html_gz_start[] asm("_binary_portal_html_gz_start");
@@ -88,16 +89,17 @@ struct Msg {
 };
 static QueueHandle_t      s_queue = nullptr;
 static sup::Supervisor*   s_sup   = nullptr;   // supervisor task only
-static esp_timer_handle_t s_reconnect_timer = nullptr;  // supervisor task only
+// One reconnect timer, created in init() and re-armed by the supervisor
+// task; s_timer_gen is the generation of the current arming. A callback
+// that races a re-arm may post the new generation early: the supervisor
+// also checks the due time, so that expiry is ignored and the real one
+// (still armed) counts.
+static esp_timer_handle_t s_reconnect_timer = nullptr;
 static esp_timer_handle_t s_watchdog_timer  = nullptr;
-static esp_timer_handle_t s_portal_timer    = nullptr;
-static bool               s_verified = false;  // creds have produced an IP
+static std::atomic<uint32_t> s_timer_gen{0};
+static uint32_t           s_cred_hash = 0;      // credHash of the creds in use
+static bool               s_verified = false;  // ...which have produced an IP
 static constexpr uint64_t WD_PERIOD_US = 10ULL * 1000 * 1000;
-
-// Consecutive no-IP watchdog restarts; survives esp_restart(), not power-on.
-static constexpr uint32_t RTC_MAGIC = 0x57494649u;  // "WIFI"
-RTC_NOINIT_ATTR static uint32_t s_rtc_magic;
-RTC_NOINIT_ATTR static uint32_t s_rtc_wd_restarts;
 
 // What other tasks (display, HTTP, main) may read; written only by the
 // supervisor task (and startProvisioning), always under s_lock.
@@ -163,28 +165,34 @@ static esp_err_t saveCredentials(const char* ssid, const char* pass) {
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
 
-    nvs_set_str(h, NVS_KEY_SSID, ssid);
-    nvs_set_str(h, NVS_KEY_PASS, pass ? pass : "");
-    nvs_erase_key(h, NVS_KEY_OK);  // new creds are unproven
-    err = nvs_commit(h);
+    err = nvs_set_str(h, NVS_KEY_SSID, ssid);
+    if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_PASS, pass ? pass : "");
+    if (err == ESP_OK) {
+        // New creds are unproven (the hash would also no longer match).
+        esp_err_t e = nvs_erase_key(h, NVS_KEY_OK);
+        if (e == ESP_ERR_NVS_NOT_FOUND) e = ESP_OK;
+        err = e;
+    }
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
     return err;
 }
 
-static bool loadVerified() {
+static bool loadVerified(uint32_t cred_hash) {
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
-    uint8_t ok = 0;
-    const bool found = nvs_get_u8(h, NVS_KEY_OK, &ok) == ESP_OK;
+    uint32_t stored = 0;
+    const bool found = nvs_get_u32(h, NVS_KEY_OK, &stored) == ESP_OK;
     nvs_close(h);
-    return found && ok == 1;
+    return found && stored == cred_hash;
 }
 
 static void setVerified() {
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err == ESP_OK) {
-        err = nvs_set_u8(h, NVS_KEY_OK, 1);
+        err = nvs_set_u32(h, NVS_KEY_OK, s_cred_hash);
+        nvs_erase_key(h, NVS_KEY_OK_V1);  // best effort; usually absent
         if (err == ESP_OK) err = nvs_commit(h);
         nvs_close(h);
     }
@@ -201,57 +209,32 @@ static void setVerified() {
 // STA supervisor task
 // ============================================================================
 
-static void process(Msg m);
-
-// The reconnect timer carries the generation it was armed with, so a
-// callback that was already running when GOT_IP arrived is recognised as
-// stale. A fresh timer per arming keeps that generation immutable.
-static void reconnectTimerCb(void* arg) {
+static void reconnectTimerCb(void*) {
     Msg m = {};
     m.ev.type = sup::Ev::ReconnectDue;
-    m.ev.gen = (uint32_t)(uintptr_t)arg;
+    m.ev.gen = s_timer_gen.load();
     post(m, pdMS_TO_TICKS(50));
 }
 
 static void disarmReconnect() {
-    if (!s_reconnect_timer) return;
     esp_timer_stop(s_reconnect_timer);  // ESP_ERR_INVALID_STATE if not armed
-    esp_timer_delete(s_reconnect_timer);
-    s_reconnect_timer = nullptr;
 }
 
 static void armReconnect(uint32_t gen, uint32_t delay_ms) {
     disarmReconnect();
-    const esp_timer_create_args_t args = {
-        .callback = &reconnectTimerCb, .arg = (void*)(uintptr_t)gen,
-        .dispatch_method = ESP_TIMER_TASK, .name = "wifi_reconnect",
-        .skip_unhandled_events = true,
-    };
-    esp_err_t err = esp_timer_create(&args, &s_reconnect_timer);
-    if (err == ESP_OK) {
-        err = esp_timer_start_once(s_reconnect_timer, (uint64_t)delay_ms * 1000);
-    }
+    s_timer_gen.store(gen);
+    const esp_err_t err =
+        esp_timer_start_once(s_reconnect_timer, (uint64_t)delay_ms * 1000);
     if (err != ESP_OK) {
-        // Don't stall the chain on a timer failure: try right away instead.
-        ESP_LOGE(TAG, "Reconnect timer failed (%s); reconnecting now",
-                 esp_err_to_name(err));
-        disarmReconnect();
-        Msg m = {};
-        m.ev.type = sup::Ev::ReconnectDue;
-        m.ev.gen = gen;
-        process(m);
+        // Not expected for a stopped, valid timer. Don't spin on it: the
+        // supervisor keeps waiting for this expiry, and the no-IP watchdog
+        // restarts the chip within 5 min.
+        ESP_LOGE(TAG, "Reconnect timer failed (%s); the no-IP watchdog will "
+                      "restart the chip", esp_err_to_name(err));
     }
 }
 
 static void watchdogTimerCb(void*) { post(sup::Ev::WatchdogTick, 0); }
-
-static void portalTimerCb(void*) {
-    ESP_LOGW(TAG, "Portal unused for %lld min with working credentials — "
-                  "restarting to retry STA",
-             (long long)(sup::kPortalTimeoutUs / 60000000));
-    s_rtc_wd_restarts = 0;
-    esp_restart();
-}
 
 static void publish() {
     const sup::Supervisor& s = *s_sup;
@@ -269,8 +252,12 @@ static void publish() {
 }
 
 // Feed one event to the supervisor and carry out what it decides.
-// Supervisor task only (armReconnect re-enters on a timer failure).
-static void process(Msg m) {
+// Supervisor task only. Returns true when carrying it out failed
+// synchronously and `m` now holds the follow-up event (ConnectFailed) to
+// process next — a loop in the caller, not recursion. Bounded: in Runtime
+// a ConnectFailed only arms the timer; in Boot it retries at most
+// sup::kBootRetries times.
+static bool process(Msg& m) {
     m.ev.now_us = esp_timer_get_time();
     if (m.ev.type == sup::Ev::LostIp) m.ev.associated = isAssociated();
     const sup::Phase before = s_sup->phase();
@@ -278,7 +265,7 @@ static void process(Msg m) {
 
     if (a.ignored) {
         ESP_LOGD(TAG, "Ignored event %d (phase %d)", (int)m.ev.type, (int)before);
-        return;
+        return false;
     }
     if (m.ev.type == sup::Ev::Disconnected) {
         if (before == sup::Phase::Runtime) {
@@ -302,7 +289,6 @@ static void process(Msg m) {
         strcpy(s_snap.ip, ip);
         s_snap.rssi = rssi;
         taskEXIT_CRITICAL(&s_lock);
-        s_rtc_wd_restarts = 0;
         if (a.reconnected) {
             ESP_LOGI(TAG, "Reconnected — IP: %s, RSSI %d dBm, %lu attempt(s), "
                      "%lld s offline", ip, rssi, (unsigned long)a.attempts_used,
@@ -315,6 +301,7 @@ static void process(Msg m) {
     publish();
     if (a.got_ip) xEventGroupSetBits(s_event_group, WIFI_CONNECTED_BIT);
 
+    bool follow_up = false;
     if (a.connect) {
         if (m.ev.type == sup::Ev::ReconnectDue) {
             ESP_LOGI(TAG, "Reconnecting (attempt %lu)",
@@ -327,18 +314,14 @@ static void process(Msg m) {
         if (err != ESP_OK) {
             // No disconnect event will follow; let the supervisor retry.
             ESP_LOGW(TAG, "esp_wifi_connect: %s", esp_err_to_name(err));
-            Msg f = {};
-            f.ev.type = sup::Ev::ConnectFailed;
-            process(f);
+            follow_up = true;
         }
     }
     if (a.disconnect) {
         const esp_err_t err = esp_wifi_disconnect();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "esp_wifi_disconnect: %s", esp_err_to_name(err));
-            Msg f = {};
-            f.ev.type = sup::Ev::ConnectFailed;
-            process(f);
+            follow_up = true;
         }
     }
     if (a.schedule) {
@@ -357,20 +340,23 @@ static void process(Msg m) {
         xEventGroupSetBits(s_event_group, WIFI_CONNECTED_BIT);  // GOT_IP won
     }
     if (a.restart) {
-        ESP_LOGE(TAG, "No IP for %lld s (%lu reconnect attempts) — restarting "
-                      "(no-IP restart %lu)",
+        ESP_LOGE(TAG, "No IP for %lld s (%lu reconnect attempts) — restarting",
                  (long long)((m.ev.now_us - s_sup->offlineSinceUs()) / 1000000),
-                 (unsigned long)s_sup->reconnectAttempts(),
-                 (unsigned long)(s_rtc_wd_restarts + 1));
-        s_rtc_wd_restarts++;
+                 (unsigned long)s_sup->reconnectAttempts());
         esp_restart();
     }
+    if (follow_up) {
+        m = {};
+        m.ev.type = sup::Ev::ConnectFailed;
+    }
+    return follow_up;
 }
 
 static void supervisorTask(void*) {
     Msg m;
     for (;;) {
-        if (xQueueReceive(s_queue, &m, portMAX_DELAY) == pdTRUE) process(m);
+        if (xQueueReceive(s_queue, &m, portMAX_DELAY) != pdTRUE) continue;
+        while (process(m)) {}
     }
 }
 
@@ -552,8 +538,15 @@ static esp_err_t handleConnect(httpd_req_t* req) {
     const char* pass = (jpass && cJSON_IsString(jpass)) ? jpass->valuestring : "";
 
     ESP_LOGI(TAG, "Portal: saving creds for '%s' and rebooting", ssid);
-    saveCredentials(ssid, pass);
+    const esp_err_t err = saveCredentials(ssid, pass);
     cJSON_Delete(json);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Portal: could not save credentials: %s",
+                 esp_err_to_name(err));
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "Could not save credentials");
+        return ESP_FAIL;
+    }
 
     // Respond before rebooting
     httpd_resp_set_type(req, "application/json");
@@ -641,22 +634,6 @@ static void startProvisioning() {
 
         ESP_LOGI(TAG, "Captive portal running at http://192.168.4.1/");
     }
-
-    // Credentials that have worked before: the AP was probably just down.
-    // Give someone kPortalTimeoutUs to reprovision, then retry STA.
-    if (s_verified) {
-        const esp_timer_create_args_t args = {
-            .callback = &portalTimerCb, .arg = nullptr,
-            .dispatch_method = ESP_TIMER_TASK, .name = "wifi_portal",
-            .skip_unhandled_events = true,
-        };
-        if (esp_timer_create(&args, &s_portal_timer) == ESP_OK &&
-            esp_timer_start_once(s_portal_timer, sup::kPortalTimeoutUs) == ESP_OK) {
-            ESP_LOGW(TAG, "Saved credentials have worked before — retrying STA "
-                          "in %lld min unless reprovisioned",
-                     (long long)(sup::kPortalTimeoutUs / 60000000));
-        }
-    }
 }
 
 // ============================================================================
@@ -665,13 +642,10 @@ static void startProvisioning() {
 
 esp_err_t init() {
     s_event_group = xEventGroupCreate();
-
-    // Consecutive no-IP watchdog restarts (RTC_NOINIT is garbage after
-    // power-on, hence the magic + reset-reason check).
-    const bool warm = s_rtc_magic == RTC_MAGIC && esp_reset_reason() == ESP_RST_SW;
-    const uint32_t wd_restarts = warm ? s_rtc_wd_restarts : 0;
-    s_rtc_magic = RTC_MAGIC;
-    s_rtc_wd_restarts = wd_restarts;
+    if (!s_event_group) {
+        ESP_LOGE(TAG, "Out of memory creating the Wi-Fi event group");
+        return ESP_ERR_NO_MEM;
+    }
 
     // Try loading credentials from NVS
     char ssid[33] = {};
@@ -688,25 +662,36 @@ esp_err_t init() {
             ESP_LOGI(TAG, "Using Kconfig WiFi credentials");
         }
     }
-    s_verified = have_creds && loadVerified();
+    s_cred_hash = have_creds ? sup::credHash(ssid, pass) : 0;
+    s_verified = have_creds && loadVerified(s_cred_hash);
 
-    const sup::Phase phase = sup::bootPhase(have_creds, s_verified, wd_restarts);
+    const sup::Phase phase = sup::bootPhase(have_creds, s_verified);
     if (phase == sup::Phase::Runtime) {
         ESP_LOGI(TAG, "Credentials have worked before — retrying STA until it "
-                      "connects (no-IP restarts so far: %lu)",
-                 (unsigned long)wd_restarts);
-    } else if (have_creds && s_verified) {
-        ESP_LOGW(TAG, "%lu no-IP restarts in a row — offering the portal",
-                 (unsigned long)wd_restarts);
+                      "connects (restarting every %lld min without an IP)",
+                 (long long)(backoff::kNoIpRestartUs / 60000000));
     }
 
     // The supervisor and its task exist before any Wi-Fi event can fire.
     static sup::Supervisor supervisor(phase, esp_timer_get_time());
     s_sup = &supervisor;
     s_queue = xQueueCreate(32, sizeof(Msg));
-    configASSERT(s_queue);
-    configASSERT(xTaskCreate(supervisorTask, "wifi_sup", 4096, nullptr, 5,
-                             nullptr) == pdPASS);
+    if (!s_queue) {
+        ESP_LOGE(TAG, "Out of memory creating the Wi-Fi supervisor queue");
+        return ESP_ERR_NO_MEM;
+    }
+    const BaseType_t task_ok =
+        xTaskCreate(supervisorTask, "wifi_sup", 4096, nullptr, 5, nullptr);
+    if (task_ok != pdPASS) {
+        ESP_LOGE(TAG, "Out of memory creating the Wi-Fi supervisor task");
+        return ESP_ERR_NO_MEM;
+    }
+    const esp_timer_create_args_t rc_args = {
+        .callback = &reconnectTimerCb, .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK, .name = "wifi_reconnect",
+        .skip_unhandled_events = true,
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&rc_args, &s_reconnect_timer));
     const esp_timer_create_args_t wd_args = {
         .callback = &watchdogTimerCb, .arg = nullptr,
         .dispatch_method = ESP_TIMER_TASK, .name = "wifi_watchdog",

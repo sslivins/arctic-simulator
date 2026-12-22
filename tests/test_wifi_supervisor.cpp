@@ -48,13 +48,22 @@ Actions connectThenDrop(Supervisor& s, int64_t t) {
 }
 
 void test_boot_phase() {
-    CHECK(bootPhase(false, false, 0) == Phase::Portal);
-    CHECK(bootPhase(false, true, 0) == Phase::Portal);
-    CHECK(bootPhase(true, false, 0) == Phase::Boot);   // unproven creds
-    CHECK(bootPhase(true, true, 0) == Phase::Runtime); // worked before
-    CHECK(bootPhase(true, true, kMaxNoIpRestarts - 1) == Phase::Runtime);
-    // After ~30 min of no-IP restarts, offer the portal again.
-    CHECK(bootPhase(true, true, kMaxNoIpRestarts) == Phase::Boot);
+    CHECK(bootPhase(false, false) == Phase::Portal);
+    CHECK(bootPhase(false, true) == Phase::Portal);
+    CHECK(bootPhase(true, false) == Phase::Boot);   // unproven creds
+    CHECK(bootPhase(true, true) == Phase::Runtime); // worked before: never
+                                                    // the portal on an outage
+}
+
+void test_cred_hash_binds_the_credential_set() {
+    const uint32_t h = credHash("y'all 2.4ghz", "secret");
+    CHECK(h != 0);
+    CHECK(h == credHash("y'all 2.4ghz", "secret"));
+    CHECK(h != credHash("y'all 2.4ghz", "secret2"));  // password changed
+    CHECK(h != credHash("other", "secret"));          // SSID changed
+    CHECK(credHash("ab", "") != credHash("a", "b"));  // field boundary
+    CHECK(credHash("open", "") == credHash("open", nullptr));  // open network
+    CHECK(credHash("", "") != 0);
 }
 
 void test_boot_gives_up_after_quick_retries() {
@@ -200,19 +209,96 @@ void test_verified_boot_keeps_retrying_with_ap_down() {
     Supervisor s(Phase::Runtime, 2 * S);
     CHECK(s.offlineSinceUs() == 2 * S);
     CHECK(s.handle(ev(Ev::StaStart, 2 * S)).connect);
-    Actions a = s.handle(ev(Ev::Disconnected, 3 * S, 201));
+    int64_t t = 3 * S;
+    Actions a = s.handle(ev(Ev::Disconnected, t, 201));
     for (uint32_t i = 0; i < kBootRetries * 3; ++i) {
         CHECK(a.schedule && !a.fail);
-        CHECK(s.handle(ev(Ev::ReconnectDue, 4 * S, 0, a.gen)).connect);
-        a = s.handle(ev(Ev::Disconnected, 5 * S, 201));
+        t += (int64_t)a.delay_ms * 1000;
+        CHECK(s.handle(ev(Ev::ReconnectDue, t, 0, a.gen)).connect);
+        a = s.handle(ev(Ev::Disconnected, t, 201));
     }
-    const Actions give = s.handle(ev(Ev::BootGiveUp, 5 * S));
+    const Actions give = s.handle(ev(Ev::BootGiveUp, t));
     CHECK(!give.fail && !give.portal && s.phase() == Phase::Runtime);
     CHECK(s.handle(ev(Ev::WatchdogTick, 2 * S + kNoIpRestartUs)).restart);
     // First connect after such a boot is "Connected", not "Reconnected".
-    Supervisor t(Phase::Runtime, S);
-    const Actions ip = t.handle(ev(Ev::GotIp, 3 * S));
+    Supervisor fresh(Phase::Runtime, S);
+    const Actions ip = fresh.handle(ev(Ev::GotIp, 3 * S));
     CHECK(ip.got_ip && !ip.reconnected);
+}
+
+void test_late_lost_ip_during_connect_does_not_double_connect() {
+    // ReconnectDue -> connect in flight -> a late LOST_IP (the driver's IP
+    // lost timer) -> must not arm a second timer whose expiry would issue a
+    // second esp_wifi_connect() while the first is still running.
+    Supervisor s(Phase::Boot, 0);
+    const Actions a = connectThenDrop(s, 10 * S);
+    CHECK(s.handle(ev(Ev::ReconnectDue, 11 * S, 0, a.gen)).connect);
+    CHECK(s.connecting());
+    const Actions lost = s.handle(ev(Ev::LostIp, 12 * S, 0, 0, false));
+    CHECK(!lost.schedule && !lost.connect && !s.timerPending());
+    // A duplicate expiry of the old arming is stale.
+    CHECK(s.handle(ev(Ev::ReconnectDue, 13 * S, 0, a.gen)).ignored);
+    // STA_START (e.g. a driver restart) doesn't stack a connect either.
+    CHECK(s.handle(ev(Ev::StaStart, 13 * S)).ignored);
+    // The attempt ends; only now is the next one scheduled.
+    const Actions d = s.handle(ev(Ev::Disconnected, 14 * S, 201));
+    CHECK(d.schedule && !d.connect && !s.connecting());
+    CHECK(s.handle(ev(Ev::ReconnectDue, 14 * S + d.delay_ms * 1000LL, 0,
+                      d.gen)).connect);
+}
+
+void test_early_expiry_of_a_rearmed_timer_is_ignored() {
+    // A callback racing a re-arm reads the new generation and fires early.
+    Supervisor s(Phase::Boot, 0);
+    const Actions first = connectThenDrop(s, 10 * S);
+    CHECK(s.handle(ev(Ev::ReconnectDue, 11 * S, 0, first.gen)).connect);
+    const Actions d = s.handle(ev(Ev::Disconnected, 12 * S, 201));
+    CHECK(d.schedule && d.delay_ms == 2000);
+    CHECK(s.handle(ev(Ev::ReconnectDue, 12 * S + 1, 0, d.gen)).ignored);
+    CHECK(s.timerPending());  // the real expiry still counts
+    CHECK(s.handle(ev(Ev::ReconnectDue, 14 * S, 0, d.gen)).connect);
+}
+
+// What wifi_manager's process() loop does when every esp_wifi_connect()
+// fails synchronously: feed ConnectFailed back until no connect is asked
+// for. It must terminate without the timer (Runtime) or after the boot
+// retries (Boot) — never spin.
+int syncFailureLoop(Supervisor& s, Actions a, int64_t now) {
+    int connects = 0;
+    while (a.connect) {
+        ++connects;
+        if (connects > 100) break;
+        a = s.handle(ev(Ev::ConnectFailed, now));
+    }
+    return connects;
+}
+
+void test_sync_connect_failures_are_bounded() {
+    Supervisor r(Phase::Runtime, S);
+    const Actions st = r.handle(ev(Ev::StaStart, S));
+    CHECK(syncFailureLoop(r, st, S) == 1);  // then waits for the timer
+    CHECK(r.timerPending() && !r.connecting());
+    Supervisor b(Phase::Boot, 0);
+    const Actions bs = b.handle(ev(Ev::StaStart, 0));
+    CHECK(syncFailureLoop(b, bs, 0) == (int)kBootRetries + 1);
+    CHECK(!b.connecting());
+    // Disconnect failure (LOST_IP while associated) goes the same way.
+    Supervisor d(Phase::Boot, 0);
+    d.handle(ev(Ev::StaStart, 0));
+    d.handle(ev(Ev::GotIp, S));
+    CHECK(d.handle(ev(Ev::LostIp, 2 * S, 0, 0, true)).disconnect);
+    CHECK(d.handle(ev(Ev::ConnectFailed, 2 * S)).schedule);
+}
+
+void test_verified_watchdog_restarts_have_no_portal_cap() {
+    // Every boot with verified credentials is Runtime, however many no-IP
+    // restarts came before: the portal never opens on an outage.
+    for (int boot = 0; boot < 20; ++boot) {
+        Supervisor s(bootPhase(true, true), 0);
+        CHECK(s.phase() == Phase::Runtime);
+        CHECK(!s.handle(ev(Ev::BootGiveUp, 20 * S)).portal);
+        CHECK(s.handle(ev(Ev::WatchdogTick, kNoIpRestartUs + 1)).restart);
+    }
 }
 
 void test_reconnect_due_ignored_when_not_pending() {
@@ -237,6 +323,11 @@ int main() {
     test_got_ip_before_give_up_stays_on_sta();
     test_verified_boot_keeps_retrying_with_ap_down();
     test_reconnect_due_ignored_when_not_pending();
+    test_cred_hash_binds_the_credential_set();
+    test_late_lost_ip_during_connect_does_not_double_connect();
+    test_early_expiry_of_a_rearmed_timer_is_ignored();
+    test_sync_connect_failures_are_bounded();
+    test_verified_watchdog_restarts_have_no_portal_cap();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

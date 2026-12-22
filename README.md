@@ -70,15 +70,18 @@ Once the simulator has had an IP, a drop is never final: it reconnects with
 exponential backoff (1, 2, 4, 8, 16, then every 30 s) and restarts itself after
 5 minutes without an IP.
 
-The first IP from a set of credentials marks them as working (NVS key `ok`,
-cleared whenever the portal saves new ones). At boot:
+The first IP from a set of credentials marks them as working: NVS key `okh`
+holds a hash of the SSID and password that got it, so credentials changed
+from the portal or built in through Kconfig count as unproven until they
+connect. At boot:
 
 - No credentials: captive portal (see below).
 - Credentials that have never worked: 5 quick tries, then the portal.
-- Credentials that have worked: keep retrying the network (also after a power
-  cycle), never the portal straight away. After 6 no-IP restarts in a row (~30 min) it
-  opens the portal for 10 minutes in case the AP's password changed, then
-  retries the network again.
+- Credentials that have worked: retry the network forever (also after a power
+  cycle or a no-IP restart); never the portal. If the AP's password really
+  changed, erase the simulator's NVS over USB (`idf.py erase-flash` or
+  `esptool.py erase_region 0x9000 0x6000`) and reflash, which brings the
+  portal back.
 
 The decisions live in `main/wifi_supervisor.h` (tested natively) and run on a
 single task, so Wi-Fi events, the reconnect timer and the watchdog can't race.

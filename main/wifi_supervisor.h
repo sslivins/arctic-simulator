@@ -7,8 +7,15 @@
  * reconnect-timer expiry, watchdog ticks, the boot wait giving up), and
  * carries out the Actions it returns. Because only that task touches the
  * state, a reconnect timer that fires just after GOT_IP, or a watchdog
- * tick queued behind GOT_IP, is judged against the up-to-date state: the
- * timer carries a generation number and stale ones are dropped.
+ * tick queued behind GOT_IP, is judged against the up-to-date state.
+ *
+ * Invariants:
+ *   - at most one esp_wifi_connect() in flight: a connect is "in flight"
+ *     from the moment it is issued until DISCONNECTED, GOT_IP or a
+ *     synchronous connect error ends it; nothing starts another meanwhile;
+ *   - at most one reconnect timer armed, and only while no connect is in
+ *     flight; its expiry counts only if it carries the current generation
+ *     and its due time has passed.
  */
 #pragma once
 
@@ -19,33 +26,39 @@
 namespace wifi {
 namespace sup {
 
-/// Boot: never had an IP with these credentials — a few quick tries, then
-///       the portal. Runtime: keep reconnecting forever (backoff + no-IP
-///       restart). Portal: provisioning owns the radio; STA/IP events are
-///       ignored.
+/// Boot:    these credentials have never produced an IP — a few quick
+///          tries, then the portal.
+/// Runtime: they have (this boot, or before: see bootPhase) — keep
+///          reconnecting forever with backoff, restart after 5 min without
+///          an IP, never open the portal.
+/// Portal:  provisioning owns the radio; STA/IP events are ignored.
 enum class Phase : uint8_t { Boot, Runtime, Portal };
 
 /// Quick connect attempts in the Boot phase before giving up.
 constexpr uint32_t kBootRetries = 5;
 
-/// Consecutive no-IP watchdog restarts (no IP in between) after which a
-/// boot with verified credentials offers the portal again (~30 min), so
-/// a changed AP password can still be fixed without a USB cable.
-constexpr uint32_t kMaxNoIpRestarts = 6;
-
-/// Portal lifetime when the saved credentials have worked before; then
-/// restart and retry STA (the AP may simply have been down).
-constexpr int64_t kPortalTimeoutUs = 10LL * 60 * 1000 * 1000;
-
 /// Phase to start in.
-///   have_creds:   an SSID is stored (NVS or Kconfig).
-///   verified:     these credentials have produced an IP before.
-///   wd_restarts:  consecutive no-IP watchdog restarts before this boot.
-constexpr Phase bootPhase(bool have_creds, bool verified,
-                          uint32_t wd_restarts) {
-    return !have_creds                                  ? Phase::Portal
-         : (verified && wd_restarts < kMaxNoIpRestarts) ? Phase::Runtime
-                                                        : Phase::Boot;
+///   have_creds: an SSID is configured (NVS or Kconfig).
+///   verified:   exactly these credentials have produced an IP before
+///               (credHash matches the stored one).
+constexpr Phase bootPhase(bool have_creds, bool verified) {
+    return !have_creds ? Phase::Portal
+         : verified    ? Phase::Runtime
+                       : Phase::Boot;
+}
+
+/// Fingerprint of a credential set (FNV-1a over ssid, NUL, password), stored
+/// with the "verified" flag so that changed credentials — saved from the
+/// portal or built in through Kconfig — are not treated as verified. Never 0.
+inline uint32_t credHash(const char* ssid, const char* pass) {
+    uint32_t h = 2166136261u;
+    auto mix = [&h](const char* s) {
+        for (; s && *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
+        h ^= 0; h *= 16777619u;  // terminator: ("ab","") != ("a","b")
+    };
+    mix(ssid);
+    mix(pass);
+    return h ? h : 1;
 }
 
 enum class Ev : uint8_t {
@@ -88,24 +101,26 @@ struct Actions {
 class Supervisor {
 public:
     Supervisor(Phase start, int64_t now_us) : phase_(start) {
-        // Runtime from the first instant (verified creds or after a watchdog
-        // restart): we are offline until the first IP.
+        // Runtime from the first instant (verified creds): we are offline
+        // until the first IP, and the no-IP watchdog counts from boot.
         if (start == Phase::Runtime) offline_since_us_ = now_us > 0 ? now_us : 1;
     }
 
     Actions handle(const Event& e) {
         Actions a;
-        if (phase_ == Phase::Portal && e.type != Ev::BootGiveUp &&
-            e.type != Ev::WatchdogTick) {
+        last_now_us_ = e.now_us;
+        if (phase_ == Phase::Portal && e.type != Ev::BootGiveUp) {
             a.ignored = true;  // provisioning owns the radio now
             return a;
         }
         switch (e.type) {
         case Ev::StaStart:
-            a.connect = true;
+            if (connecting_) { a.ignored = true; break; }
+            startConnect(a);
             break;
 
         case Ev::Disconnected:
+            connecting_ = false;
             connected_ = false;
             ++disconnects_;
             last_reason_ = e.reason;
@@ -114,6 +129,7 @@ public:
             break;
 
         case Ev::ConnectFailed:
+            connecting_ = false;
             connected_ = false;
             markOffline(e.now_us);
             retryOrFail(a);
@@ -127,6 +143,7 @@ public:
             a.cancel_timer = true;
             ++gen_;                 // any timer already in flight is stale
             timer_pending_ = false;
+            connecting_ = false;
             connected_ = true;
             was_online_ = true;
             offline_since_us_ = 0;
@@ -142,6 +159,10 @@ public:
                 // Associated without an address: drop the association so the
                 // disconnect path runs a fresh connect + DHCP.
                 a.disconnect = true;
+            } else if (connecting_) {
+                // A late LOST_IP while a connect is in flight: that attempt
+                // ends in GOT_IP or DISCONNECTED, which decides what's next.
+                a.ignored = true;
             } else {
                 retryOrFail(a);
             }
@@ -149,13 +170,17 @@ public:
 
         case Ev::ReconnectDue:
             if (phase_ != Phase::Runtime || e.gen != gen_ || !timer_pending_ ||
-                connected_) {
+                e.now_us < due_us_ || connected_) {
                 a.ignored = true;
                 break;
             }
             timer_pending_ = false;
+            if (connecting_) {  // not reachable by construction; stay single
+                a.ignored = true;
+                break;
+            }
             ++reconnect_attempts_;
-            a.connect = true;
+            startConnect(a);
             break;
 
         case Ev::WatchdogTick:
@@ -166,9 +191,10 @@ public:
         case Ev::BootGiveUp:
             // GOT_IP won the race, or these credentials have worked
             // before: stay on STA and let the reconnect logic carry on.
-            if (connected_ || phase_ == Phase::Runtime) break;
+            if (connected_ || phase_ != Phase::Boot) break;
             ++gen_;
             timer_pending_ = false;
+            connecting_ = false;
             a.cancel_timer = true;
             a.portal = true;
             phase_ = Phase::Portal;
@@ -179,6 +205,8 @@ public:
 
     Phase    phase() const              { return phase_; }
     bool     connected() const          { return connected_; }
+    bool     connecting() const         { return connecting_; }
+    bool     timerPending() const       { return timer_pending_; }
     int64_t  offlineSinceUs() const     { return offline_since_us_; }
     uint32_t disconnects() const        { return disconnects_; }
     uint32_t reconnectAttempts() const  { return reconnect_attempts_; }
@@ -190,19 +218,25 @@ private:
         if (offline_since_us_ == 0) offline_since_us_ = now_us > 0 ? now_us : 1;
     }
 
+    void startConnect(Actions& a) {
+        connecting_ = true;
+        a.connect = true;
+    }
+
     void retryOrFail(Actions& a) {
         if (phase_ == Phase::Runtime) {
-            if (timer_pending_) return;  // one reconnect in flight at a time
+            if (timer_pending_ || connecting_) return;  // one at a time
             ++gen_;
             timer_pending_ = true;
             a.schedule = true;
             a.gen = gen_;
             a.attempt = backoff_attempt_ + 1;
             a.delay_ms = backoff::delayMs(backoff_attempt_++);
+            due_us_ = last_now_us_ + (int64_t)a.delay_ms * 1000;
         } else if (boot_retries_ < kBootRetries) {
             ++boot_retries_;
-            a.connect = true;
             a.attempt = boot_retries_;
+            startConnect(a);
         } else {
             a.fail = true;
         }
@@ -210,9 +244,12 @@ private:
 
     Phase    phase_;
     bool     connected_          = false;
+    bool     connecting_         = false;  // an esp_wifi_connect() is in flight
     bool     was_online_         = false;  // had an IP during this boot
     bool     timer_pending_      = false;
     uint32_t gen_                = 0;
+    int64_t  due_us_             = 0;      // pending timer's due time
+    int64_t  last_now_us_        = 0;
     int64_t  offline_since_us_   = 0;
     uint32_t backoff_attempt_    = 0;
     uint32_t boot_retries_       = 0;
