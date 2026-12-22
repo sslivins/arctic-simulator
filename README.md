@@ -68,7 +68,9 @@ Returns simulator status, Modbus statistics, and playback state.
 
 Once the simulator has had an IP, a drop is never final: it reconnects with
 exponential backoff (1, 2, 4, 8, 16, then every 30 s) and restarts itself after
-5 minutes without an IP.
+5 minutes without an IP. After 6 such restarts in a row with no IP in between
+it stops restarting and just keeps retrying every 30 s. The count lives in RTC
+memory: a power cycle or USB reset starts it again, and any IP clears it.
 
 The first IP from a set of credentials marks them as working: NVS key `okh`
 holds a hash of the SSID and password that got it, so credentials changed

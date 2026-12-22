@@ -12,7 +12,8 @@
  *
  * Once STA has had an IP, a drop is never final: reconnect with
  * exponential backoff from an esp_timer, and restart the chip if there has
- * been no IP for 5 minutes. Credentials that have produced an IP are marked
+ * been no IP for 5 minutes (at most sup::kMaxNoIpRestarts times in a row,
+ * then keep retrying in-process). Credentials that have produced an IP are marked
  * verified in NVS (with a hash of the SSID + password, so changed
  * credentials are not); a boot with verified credentials retries STA
  * forever and never opens the portal. The decisions live in
@@ -20,6 +21,7 @@
  */
 #include "wifi_manager.h"
 #include "wifi_supervisor.h"
+#include "esp_attr.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -100,6 +102,26 @@ static std::atomic<uint32_t> s_timer_gen{0};
 static uint32_t           s_cred_hash = 0;      // credHash of the creds in use
 static bool               s_verified = false;  // ...which have produced an IP
 static constexpr uint64_t WD_PERIOD_US = 10ULL * 1000 * 1000;
+
+// Consecutive no-IP watchdog restarts (sup::kMaxNoIpRestarts caps them).
+// Kept in RTC memory, which survives esp_restart() but not a power-on or
+// USB/chip reset. Read and cleared at boot, set only just before a
+// watchdog restart, so any other reset starts a new chain.
+struct RestartChain { uint32_t magic; uint32_t count; };
+static RTC_NOINIT_ATTR RestartChain s_restart_chain;
+static constexpr uint32_t kRestartChainMagic = 0x57A11D06u;
+
+static uint32_t takeRestartChain() {
+    uint32_t n = 0;
+    if (esp_reset_reason() == ESP_RST_SW &&
+        s_restart_chain.magic == kRestartChainMagic &&
+        s_restart_chain.count <= sup::kMaxNoIpRestarts) {
+        n = s_restart_chain.count;
+    }
+    s_restart_chain.magic = 0;
+    s_restart_chain.count = 0;
+    return n;
+}
 
 // What other tasks (display, HTTP, main) may read; written only by the
 // supervisor task (and startProvisioning), always under s_lock.
@@ -291,8 +313,8 @@ static bool process(Msg& m) {
         taskEXIT_CRITICAL(&s_lock);
         if (a.reconnected) {
             ESP_LOGI(TAG, "Reconnected — IP: %s, RSSI %d dBm, %lu attempt(s), "
-                     "%lld s offline", ip, rssi, (unsigned long)a.attempts_used,
-                     (long long)(a.offline_us / 1000000));
+                     "%ld s offline", ip, rssi, (unsigned long)a.attempts_used,
+                     (long)(a.offline_us / 1000000));
         } else {
             ESP_LOGI(TAG, "Connected — IP: %s, RSSI %d dBm", ip, rssi);
         }
@@ -339,10 +361,21 @@ static bool process(Msg& m) {
     if (m.ev.type == sup::Ev::BootGiveUp && !a.portal) {
         xEventGroupSetBits(s_event_group, WIFI_CONNECTED_BIT);  // GOT_IP won
     }
+    if (a.restart_capped) {
+        ESP_LOGE(TAG, "No IP after %lu restarts in a row — no more restarts; "
+                      "still retrying every %lu s",
+                 (unsigned long)sup::kMaxNoIpRestarts,
+                 (unsigned long)(backoff::kMaxDelayMs / 1000));
+    }
     if (a.restart) {
-        ESP_LOGE(TAG, "No IP for %lld s (%lu reconnect attempts) — restarting",
-                 (long long)((m.ev.now_us - s_sup->offlineSinceUs()) / 1000000),
-                 (unsigned long)s_sup->reconnectAttempts());
+        const uint32_t n = s_sup->priorRestarts() + 1;
+        ESP_LOGE(TAG, "No IP for %ld s (%lu reconnect attempts) — restarting "
+                      "(%lu/%lu)",
+                 (long)((m.ev.now_us - s_sup->offlineSinceUs()) / 1000000),
+                 (unsigned long)s_sup->reconnectAttempts(),
+                 (unsigned long)n, (unsigned long)sup::kMaxNoIpRestarts);
+        s_restart_chain.count = n;
+        s_restart_chain.magic = kRestartChainMagic;
         esp_restart();
     }
     if (follow_up) {
@@ -438,7 +471,8 @@ static bool trySTA(const char* ssid, const char* pass, bool wait_forever) {
 
     // Runtime phase (credentials that have worked before, see bootPhase):
     // wait however long it takes — the supervisor keeps reconnecting and
-    // restarts every 5 min without an IP, rather than opening the portal
+    // restarts after 5 min without an IP (up to sup::kMaxNoIpRestarts in a
+    // row), rather than opening the portal
     // because the AP happens to be down.
     const TickType_t wait = wait_forever ? portMAX_DELAY
                                          : pdMS_TO_TICKS(STA_TIMEOUT_MS);
@@ -666,14 +700,19 @@ esp_err_t init() {
     s_verified = have_creds && loadVerified(s_cred_hash);
 
     const sup::Phase phase = sup::bootPhase(have_creds, s_verified);
+    const uint32_t prior_restarts = takeRestartChain();
     if (phase == sup::Phase::Runtime) {
         ESP_LOGI(TAG, "Credentials have worked before — retrying STA until it "
-                      "connects (restarting every %lld min without an IP)",
-                 (long long)(backoff::kNoIpRestartUs / 60000000));
+                      "connects (restarting after %ld min without an IP, "
+                      "%lu/%lu restarts used)",
+                 (long)(backoff::kNoIpRestartUs / 60000000),
+                 (unsigned long)prior_restarts,
+                 (unsigned long)sup::kMaxNoIpRestarts);
     }
 
     // The supervisor and its task exist before any Wi-Fi event can fire.
-    static sup::Supervisor supervisor(phase, esp_timer_get_time());
+    static sup::Supervisor supervisor(phase, esp_timer_get_time(),
+                                      prior_restarts);
     s_sup = &supervisor;
     s_queue = xQueueCreate(32, sizeof(Msg));
     if (!s_queue) {
@@ -691,14 +730,19 @@ esp_err_t init() {
         .dispatch_method = ESP_TIMER_TASK, .name = "wifi_reconnect",
         .skip_unhandled_events = true,
     };
-    ESP_ERROR_CHECK(esp_timer_create(&rc_args, &s_reconnect_timer));
     const esp_timer_create_args_t wd_args = {
         .callback = &watchdogTimerCb, .arg = nullptr,
         .dispatch_method = ESP_TIMER_TASK, .name = "wifi_watchdog",
         .skip_unhandled_events = true,
     };
-    ESP_ERROR_CHECK(esp_timer_create(&wd_args, &s_watchdog_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(s_watchdog_timer, WD_PERIOD_US));
+    esp_err_t err = esp_timer_create(&rc_args, &s_reconnect_timer);
+    if (err == ESP_OK) err = esp_timer_create(&wd_args, &s_watchdog_timer);
+    if (err == ESP_OK) err = esp_timer_start_periodic(s_watchdog_timer, WD_PERIOD_US);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not create the Wi-Fi timers: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());

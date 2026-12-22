@@ -30,12 +30,17 @@ namespace sup {
 ///          tries, then the portal.
 /// Runtime: they have (this boot, or before: see bootPhase) — keep
 ///          reconnecting forever with backoff, restart after 5 min without
-///          an IP, never open the portal.
+///          an IP (at most kMaxNoIpRestarts times in a row, then just keep
+///          retrying), never open the portal.
 /// Portal:  provisioning owns the radio; STA/IP events are ignored.
 enum class Phase : uint8_t { Boot, Runtime, Portal };
 
 /// Quick connect attempts in the Boot phase before giving up.
 constexpr uint32_t kBootRetries = 5;
+
+/// Consecutive no-IP watchdog restarts (no IP in between) before the
+/// watchdog stops restarting; STA retries then carry on in-process forever.
+constexpr uint32_t kMaxNoIpRestarts = 6;
 
 /// Phase to start in.
 ///   have_creds: an SSID is configured (NVS or Kconfig).
@@ -94,13 +99,18 @@ struct Actions {
     int64_t  offline_us    = 0;      //   ...after this long offline
     uint32_t attempts_used = 0;      //   ...and this many timer attempts
     bool     restart       = false;  // no IP for kNoIpRestartUs
+    bool     restart_capped = false; // ...but kMaxNoIpRestarts already used
+                                     //   (set once; keep retrying instead)
     bool     portal        = false;  // BootGiveUp: entered the portal
     bool     ignored       = false;  // stale or out-of-phase event
 };
 
 class Supervisor {
 public:
-    Supervisor(Phase start, int64_t now_us) : phase_(start) {
+    /// prior_restarts: consecutive no-IP watchdog restarts that led to this
+    /// boot (0 after a power-on or any other reset).
+    Supervisor(Phase start, int64_t now_us, uint32_t prior_restarts = 0)
+        : phase_(start), prior_restarts_(prior_restarts) {
         // Runtime from the first instant (verified creds): we are offline
         // until the first IP, and the no-IP watchdog counts from boot.
         if (start == Phase::Runtime) offline_since_us_ = now_us > 0 ? now_us : 1;
@@ -149,6 +159,8 @@ public:
             offline_since_us_ = 0;
             backoff_attempt_ = 0;
             boot_retries_ = 0;
+            prior_restarts_ = 0;      // the chain of no-IP restarts is over
+            restart_capped_ = false;
             phase_ = Phase::Runtime;
             break;
 
@@ -183,10 +195,18 @@ public:
             startConnect(a);
             break;
 
-        case Ev::WatchdogTick:
-            a.restart = phase_ == Phase::Runtime && !connected_ &&
-                        backoff::shouldRestart(true, offline_since_us_, e.now_us);
+        case Ev::WatchdogTick: {
+            const bool due = phase_ == Phase::Runtime && !connected_ &&
+                backoff::shouldRestart(true, offline_since_us_, e.now_us);
+            if (!due) break;
+            if (prior_restarts_ < kMaxNoIpRestarts) {
+                a.restart = true;
+            } else if (!restart_capped_) {
+                restart_capped_ = true;
+                a.restart_capped = true;
+            }
             break;
+        }
 
         case Ev::BootGiveUp:
             // GOT_IP won the race, or these credentials have worked
@@ -212,6 +232,7 @@ public:
     uint32_t reconnectAttempts() const  { return reconnect_attempts_; }
     int32_t  lastReason() const         { return last_reason_; }
     uint32_t backoffAttempt() const     { return backoff_attempt_; }
+    uint32_t priorRestarts() const      { return prior_restarts_; }
 
 private:
     void markOffline(int64_t now_us) {
@@ -243,6 +264,8 @@ private:
     }
 
     Phase    phase_;
+    uint32_t prior_restarts_;
+    bool     restart_capped_     = false;
     bool     connected_          = false;
     bool     connecting_         = false;  // an esp_wifi_connect() is in flight
     bool     was_online_         = false;  // had an IP during this boot

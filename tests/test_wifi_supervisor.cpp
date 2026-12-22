@@ -293,12 +293,49 @@ void test_sync_connect_failures_are_bounded() {
 void test_verified_watchdog_restarts_have_no_portal_cap() {
     // Every boot with verified credentials is Runtime, however many no-IP
     // restarts came before: the portal never opens on an outage.
-    for (int boot = 0; boot < 20; ++boot) {
-        Supervisor s(bootPhase(true, true), 0);
+    for (uint32_t boot = 0; boot < 20; ++boot) {
+        Supervisor s(bootPhase(true, true), 0, boot);
         CHECK(s.phase() == Phase::Runtime);
         CHECK(!s.handle(ev(Ev::BootGiveUp, 20 * S)).portal);
-        CHECK(s.handle(ev(Ev::WatchdogTick, kNoIpRestartUs + 1)).restart);
+        const Actions w = s.handle(ev(Ev::WatchdogTick, kNoIpRestartUs + 1));
+        CHECK(!w.portal);
+        CHECK(w.restart == (boot < kMaxNoIpRestarts));
     }
+}
+
+void test_restart_cap_keeps_retrying_in_process() {
+    // kMaxNoIpRestarts restarts in a row already: no more restarts, report
+    // the cap once, and the reconnect chain carries on forever.
+    Supervisor s(Phase::Runtime, 0, kMaxNoIpRestarts);
+    CHECK(s.handle(ev(Ev::StaStart, 0)).connect);
+    int64_t t = S;
+    Actions a = s.handle(ev(Ev::Disconnected, t, 201));
+    bool capped_reported = false;
+    for (int i = 0; i < 200; ++i) {  // ~100 min of 30 s retries
+        CHECK(a.schedule);
+        t += (int64_t)a.delay_ms * 1000;
+        const Actions w = s.handle(ev(Ev::WatchdogTick, t));
+        CHECK(!w.restart && !w.portal);
+        if (w.restart_capped) {
+            CHECK(!capped_reported);
+            capped_reported = true;
+        }
+        CHECK(s.handle(ev(Ev::ReconnectDue, t, 0, a.gen)).connect);
+        a = s.handle(ev(Ev::Disconnected, t, 201));
+    }
+    CHECK(capped_reported);
+    // An IP ends the chain: a later outage may restart again.
+    s.handle(ev(Ev::ReconnectDue, t + 30 * S, 0, a.gen));
+    CHECK(s.handle(ev(Ev::GotIp, t + 31 * S)).got_ip);
+    CHECK(s.priorRestarts() == 0);
+    const int64_t drop = t + 40 * S;
+    s.handle(ev(Ev::Disconnected, drop, 8));
+    CHECK(s.handle(ev(Ev::WatchdogTick, drop + kNoIpRestartUs)).restart);
+}
+
+void test_restart_below_cap() {
+    Supervisor s(Phase::Runtime, 0, kMaxNoIpRestarts - 1);
+    CHECK(s.handle(ev(Ev::WatchdogTick, kNoIpRestartUs + 1)).restart);
 }
 
 void test_reconnect_due_ignored_when_not_pending() {
@@ -328,6 +365,8 @@ int main() {
     test_early_expiry_of_a_rearmed_timer_is_ignored();
     test_sync_connect_failures_are_bounded();
     test_verified_watchdog_restarts_have_no_portal_cap();
+    test_restart_cap_keeps_retrying_in_process();
+    test_restart_below_cap();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
