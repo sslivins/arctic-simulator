@@ -17,6 +17,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include <stdint.h>
 
 namespace wifi {
 
@@ -50,6 +51,17 @@ const char* getAPName();
 
 /// mDNS hostname (e.g. "arctic-sim-a1b2c3").
 const char* getHostname();
+
+/// STA link health, for /api/status.
+struct Stats {
+    bool     connected;
+    int      rssi;                   // dBm; live when connected, else last
+    uint32_t disconnects;            // since boot
+    uint32_t reconnect_attempts;     // backoff attempts since boot
+    int      last_disconnect_reason; // wifi_err_reason_t, 0 = none
+    uint32_t offline_s;              // seconds without an IP, 0 when online
+};
+Stats getStats();
 
 /// Erase stored WiFi credentials from NVS.  The caller should reboot
 /// afterward so the device re-enters provisioning mode.

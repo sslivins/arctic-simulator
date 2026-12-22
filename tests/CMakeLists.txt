@@ -91,3 +91,11 @@ target_include_directories(test_presets_semantic PRIVATE
 )
 
 add_test(NAME presets_semantic COMMAND test_presets_semantic)
+
+# ----- wifi reconnect policy (header-only) ---------------------------------
+add_executable(test_wifi_backoff test_wifi_backoff.cpp)
+target_include_directories(test_wifi_backoff PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main
+)
+
+add_test(NAME wifi_backoff COMMAND test_wifi_backoff)

@@ -211,6 +211,15 @@ static esp_err_t handleGetStatus(httpd_req_t* req) {
 
     cJSON_AddBoolToObject(json, "simulation", simulation::isEnabled());
 
+    const wifi::Stats ws = wifi::getStats();
+    cJSON* wj = cJSON_AddObjectToObject(json, "wifi");
+    cJSON_AddBoolToObject(wj, "connected", ws.connected);
+    cJSON_AddNumberToObject(wj, "rssi", ws.rssi);
+    cJSON_AddNumberToObject(wj, "disconnects", ws.disconnects);
+    cJSON_AddNumberToObject(wj, "reconnect_attempts", ws.reconnect_attempts);
+    cJSON_AddNumberToObject(wj, "last_disconnect_reason", ws.last_disconnect_reason);
+    cJSON_AddNumberToObject(wj, "offline_s", ws.offline_s);
+
     // SSE stream
     cJSON* st = cJSON_AddObjectToObject(json, "stream");
     cJSON_AddBoolToObject(st, "active", (bool)s_streaming);

@@ -60,6 +60,18 @@ GET /api/status
 
 Returns simulator status, Modbus statistics, and playback state.
 
+`wifi` reports link health: `connected`, `rssi` (dBm), `disconnects` and
+`reconnect_attempts` since boot, `last_disconnect_reason` (ESP-IDF
+`wifi_err_reason_t`, 0 = none) and `offline_s`.
+
+### Wi-Fi recovery
+
+If the first connection after boot fails, the simulator opens the captive
+portal (see below). Once it has had an IP, a drop is never final: it
+reconnects with exponential backoff (1, 2, 4, 8, 16, then every 30 s) and
+restarts itself after 5 minutes without an IP. After such a restart it keeps
+retrying the saved network instead of opening the portal.
+
 ### Semantic state (preferred)
 
 Every field, flag, enum and fault is named by the **arctic-macon** library
